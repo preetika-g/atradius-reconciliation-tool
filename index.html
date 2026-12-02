@@ -354,6 +354,7 @@ function switchTool(t){
           <th>Retailer</th><th>Retailer ID</th><th>Checkout ID</th>
           <th>Due date</th><th>Ccy</th><th style="text-align:right">Amount</th>
           <th style="text-align:right">Collected</th><th>Status</th>
+          <th title="Atradius remittance line(s) whose recovered amount reconciles this checkout, oldest first">Remittance(s)</th>
         </tr></thead>
         <tbody id="db-tb"></tbody>
       </table></div>
@@ -833,6 +834,49 @@ function onPeriodChange(){
 
 function tP(p){selPeriods=new Set([p]);}
 
+// Sort key for a remittance date/period: "October 2026", "15/10/2026", "2026-10-15"
+function remitKey(s){
+  s=String(s||'').trim();
+  var months={january:1,february:2,march:3,april:4,may:5,june:6,july:7,august:8,september:9,october:10,november:11,december:12,
+    janvier:1,fevrier:2,'février':2,mars:3,avril:4,mai:5,juin:6,juillet:7,aout:8,'août':8,septembre:9,octobre:10,novembre:11,decembre:12,'décembre':12};
+  var m=s.toLowerCase().match(/^([a-zéû]+)\s+(\d{4})$/);
+  if(m&&months[m[1]])return parseInt(m[2])*10000+months[m[1]]*100;
+  m=s.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/);
+  if(m)return parseInt(m[3])*10000+parseInt(m[2])*100+parseInt(m[1]);
+  m=s.match(/^(\d{4})[\/.-](\d{1,2})[\/.-](\d{1,2})/);
+  if(m)return parseInt(m[1])*10000+parseInt(m[2])*100+parseInt(m[3]);
+  return 0;
+}
+
+// Link each checkout to the remittance line(s) that funded its collected amount.
+// Remittances are consumed oldest first, in the same order checkouts are filled (oldest due date first).
+function allocRemits(chks,lines){
+  var q=lines.map(function(c,i){return{c:c,i:i,left:c.amount};});
+  q.sort(function(a,b){return(remitKey(a.c.period)-remitKey(b.c.period))||(a.i-b.i);});
+  var qi=0;
+  for(var i=0;i<chks.length;i++){
+    var chk=chks[i],need=chk.collected||0;chk.remits=[];
+    while(need>0.005&&qi<q.length){
+      var take=Math.min(need,q[qi].left),c=q[qi].c;
+      chk.remits.push({period:c.period,ref:c.ref||'',invoice:c.invoice||'',amount:parseFloat(take.toFixed(2)),lineAmount:c.amount});
+      need-=take;q[qi].left-=take;
+      if(q[qi].left<=0.005)qi++;
+    }
+  }
+}
+
+function remitLabel(x){
+  return [x.ref||'no ref',x.invoice?'Inv '+x.invoice:'',x.period].filter(Boolean).join(' · ');
+}
+
+function remitCSV(r){
+  return (r.remits||[]).map(function(x){
+    var s=remitLabel(x)+' · '+x.amount.toFixed(2);
+    if(Math.abs(x.amount-x.lineAmount)>0.005)s+=' of '+x.lineAmount.toFixed(2);
+    return s;
+  }).join(' | ');
+}
+
 function runRecon(){
   var err=document.getElementById('re');err.textContent='';
   if(!CD.length){err.textContent='No collection data loaded.';return;}
@@ -841,10 +885,12 @@ function runRecon(){
   var pv=document.getElementById('period-select').value;
   var useAll=pv==='ALL';
   var wc=[];for(var i=0;i<CD.length;i++){if(useAll||CD[i].period===pv)wc.push(CD[i]);}
-  var cB={},pB={},nB={},curB={};
+  var cB={},pB={},nB={},curB={},lB={};
   for(var i=0;i<wc.length;i++){
     var c=wc[i];
     cB[c.retailerId]=(cB[c.retailerId]||0)+c.amount;
+    if(!lB[c.retailerId])lB[c.retailerId]=[];
+    lB[c.retailerId].push(c);
     if(!pB[c.retailerId])pB[c.retailerId]=[];
     if(pB[c.retailerId].indexOf(c.period)<0)pB[c.retailerId].push(c.period);
     if(!nB[c.retailerId])nB[c.retailerId]=c.name;
@@ -880,6 +926,7 @@ function runRecon(){
       RR.push(chk);
     }
     if(rem>0.01)XC.push({name:nB[rid]||rid,retailerId:rid,amount:parseFloat(rem.toFixed(2)),currency:curB[rid]||'EUR',periods:pB[rid]||[]});
+    allocRemits(chks,lB[rid]||[]);
   }
   for(var rid in kB){if(!mid[rid])for(var i=0;i<kB[rid].length;i++)RR.push(kB[rid][i]);}
   document.getElementById('rss').style.display='';
@@ -1376,7 +1423,7 @@ function renderDBResult(){
   var tb=document.getElementById('db-tb');
   if(!tb)return;
   if(!notInDB.length){
-    tb.innerHTML='<tr><td colspan="8" class="empty">All reconciled checkouts are already in the database. Nothing to sync.</td></tr>';
+    tb.innerHTML='<tr><td colspan="9" class="empty">All reconciled checkouts are already in the database. Nothing to sync.</td></tr>';
     var cpBtn=document.getElementById('db-cp-btn');
     if(cpBtn)cpBtn.disabled=true;
     return;
@@ -1392,9 +1439,20 @@ function renderDBResult(){
       +'<td class="mono">'+(r.currency||'—')+'</td>'
       +'<td style="text-align:right" class="mono">'+fmt(r.amount)+'</td>'
       +'<td style="text-align:right" class="mono">'+fmt(r.collected||0)+'</td>'
-      +'<td>'+sb(r.status)+'</td></tr>';
+      +'<td>'+sb(r.status)+'</td>'
+      +'<td class="mono" style="font-size:10px;line-height:1.5;white-space:nowrap">'+remitCell(r)+'</td></tr>';
   }
   tb.innerHTML=h;
+}
+
+function remitCell(r){
+  if(!r.remits)return '<span style="color:var(--text2)">Re-run reconciliation</span>';
+  if(!r.remits.length)return '—';
+  return r.remits.map(function(x){
+    var amt=fmt(x.amount);
+    if(Math.abs(x.amount-x.lineAmount)>0.005)amt+=' <span style="color:var(--text2)">of '+fmt(x.lineAmount)+'</span>';
+    return remitLabel(x)+' · <strong>'+amt+'</strong>';
+  }).join('<br>');
 }
 
 function cpDBFilteredIDs(){
@@ -1428,8 +1486,12 @@ function exDBFiltered(){
   if(!DB_IDS||!RR.length){alert('Run DB check first.');return;}
   var notInDB=RR.filter(function(r){return(r.status==='paid-full'||r.status==='paid-thr')&&!DB_IDS.has(String(r.checkoutId||'').trim());});
   if(!notInDB.length){alert('Nothing to export — all are already in the database.');return;}
-  var rows=[['Retailer','Retailer ID','Checkout ID','Due Date','Currency','Amount','Collected','Status']];
-  for(var i=0;i<notInDB.length;i++){var r=notInDB[i];rows.push([r.name||'',r.retailerId,r.checkoutId,r.dueDate||'',r.currency||'',r.amount.toFixed(2),(r.collected||0).toFixed(2),r.status]);}
+  var rows=[['Retailer','Retailer ID','Checkout ID','Due Date','Currency','Amount','Collected','Status','Remittance References','Remittance Invoices','Remittance Dates','Remittance(s) detail']];
+  for(var i=0;i<notInDB.length;i++){
+    var r=notInDB[i],rm=r.remits||[];
+    function uniq(f){var o=[];rm.forEach(function(x){var v=x[f];if(v&&o.indexOf(v)<0)o.push(v);});return o.join('; ');}
+    rows.push([r.name||'',r.retailerId,r.checkoutId,r.dueDate||'',r.currency||'',r.amount.toFixed(2),(r.collected||0).toFixed(2),r.status,uniq('ref'),uniq('invoice'),uniq('period'),remitCSV(r)]);
+  }
   dlCSV(rows,'atradius_not_in_db_'+new Date().toISOString().slice(0,10)+'.csv');
 }
 
